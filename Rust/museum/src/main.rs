@@ -23,7 +23,7 @@ fn main() {
             ..default()
         })
         .init_resource::<InspectionState>()
-        .add_systems(Startup, (setup, setup_inspection_ui))
+        .add_systems(Startup, (setup, setup_inspection_ui, setup_inspect_prompt))
         .add_systems(
         Update,
         (
@@ -76,7 +76,13 @@ fn detect_exhibit(
     camera_q: Query<&GlobalTransform, With<PlayerCamera>>,
     exhibits: Query<(Entity, &GlobalTransform, &Name), With<Exhibit>>,
     mut inspection: ResMut<InspectionState>,
+    mut prompt_q: Query<&mut Visibility, With<InspectPrompt>>,
 ) {
+    let Ok(mut prompt) = prompt_q.single_mut() else {
+        return;
+    };
+    *prompt = Visibility::Hidden;
+
     if inspection.active.is_some() {
         return;
     }
@@ -84,10 +90,6 @@ fn detect_exhibit(
     let Ok(camera) = camera_q.single() else {
         return;
     };
-
-    if !keys.just_pressed(KeyCode::KeyE) {
-        return;
-    }
 
     let origin = camera.translation();
     let forward = camera.forward();
@@ -98,8 +100,12 @@ fn detect_exhibit(
         let alignment = forward.dot(offset.normalize_or_zero());
 
         if distance < 3.0 && alignment > 0.95 {
-            inspection.active = Some(entity);
-            info!("Inspecting: {}", name);
+            if keys.just_pressed(KeyCode::KeyE) {
+                inspection.active = Some(entity);
+                info!("Inspecting: {}", name);
+            } else {
+                *prompt = Visibility::Visible;
+            }
             break;
         }
     }
@@ -174,6 +180,25 @@ fn setup_inspection_ui(mut commands: Commands) {
                 },
             ));
         });
+}
+#[derive(Component)]
+struct InspectPrompt;
+
+fn setup_inspect_prompt(mut commands: Commands) {
+    commands.spawn((
+        InspectPrompt,
+        Text::new("[E] Inspect"),
+        TextColor(Color::WHITE),
+        BackgroundColor(Color::srgba(0.02, 0.02, 0.025, 0.85)),
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: Val::Percent(20.0),
+            align_self: AlignSelf::Center,
+            padding: UiRect::axes(Val::Px(16.0), Val::Px(8.0)),
+            ..default()
+        },
+        Visibility::Hidden,
+    ));
 }
 // "collider_"로 시작하는 메시에 자동으로 물리 충돌체(Trimesh) 부착
 fn setup_colliders_from_glb(
