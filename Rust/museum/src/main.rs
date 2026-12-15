@@ -22,26 +22,88 @@ fn main() {
             brightness: 450.0,
             ..default()
         })
-        .add_systems(Startup, setup)
+        .init_resource::<InspectionState>()
+        .add_systems(Startup, (setup, setup_inspection_ui))
         .add_systems(
-            Update,
+        Update,
+        (
+            setup_colliders_from_glb,
+            setup_exhibits,
             (
-                setup_colliders_from_glb,
+                detect_exhibit,
+                inspect_exhibit,
+                inspection_feedback,
                 grab_cursor,
                 player_look,
                 player_move,
                 player_crouch,
-            ),
-        )
+            ).chain(),
+        ),
+    )
         .run();
 }
-
+#[derive(Component)]
+struct InspectionPopup;
 #[derive(Component)]
 struct Player;
-
+#[derive(Component)]
+struct Exhibit {
+    original_rotation: Quat,
+}
+#[derive(Resource, Default)]
+struct InspectionState {
+    active: Option<Entity>,
+}
 #[derive(Component)]
 struct PlayerCamera;
+fn setup_exhibits(
+    mut commands: Commands,
+    exhibits: Query<(Entity, &Name, &Transform), Added<Name>>,
+) {
+    for (entity, name, tf) in &exhibits {
+        if name.as_str().starts_with("Exhibit_") {
+            commands.entity(entity).insert(Exhibit {
+                original_rotation: tf.rotation,
+            });
 
+            info!("Registered exhibit: {}", name);
+        }
+    }
+}
+
+fn detect_exhibit(
+    keys: Res<ButtonInput<KeyCode>>,
+    camera_q: Query<&GlobalTransform, With<PlayerCamera>>,
+    exhibits: Query<(Entity, &GlobalTransform, &Name), With<Exhibit>>,
+    mut inspection: ResMut<InspectionState>,
+) {
+    if inspection.active.is_some() {
+        return;
+    }
+
+    let Ok(camera) = camera_q.single() else {
+        return;
+    };
+
+    if !keys.just_pressed(KeyCode::KeyE) {
+        return;
+    }
+
+    let origin = camera.translation();
+    let forward = camera.forward();
+
+    for (entity, tf, name) in &exhibits {
+        let offset = tf.translation() - origin;
+        let distance = offset.length();
+        let alignment = forward.dot(offset.normalize_or_zero());
+
+        if distance < 3.0 && alignment > 0.95 {
+            inspection.active = Some(entity);
+            info!("Inspecting: {}", name);
+            break;
+        }
+    }
+}
 fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
     // 1. assets/museum.glb 로드
     commands.spawn(SceneRoot(
@@ -81,7 +143,38 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
             ));
         });
 }
-
+fn setup_inspection_ui(mut commands: Commands) {
+    commands
+        .spawn((
+            InspectionPopup,
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(36.0),
+                width: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            Visibility::Hidden,
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                Text::new(
+                    "EXHIBIT INSPECTION\n\
+                     [LMB + Drag] Rotate    [R] Reset    [Esc] Exit"
+                ),
+                TextColor(Color::WHITE),
+                TextLayout::new_with_justify(Justify::Center),
+                BackgroundColor(Color::srgba(0.02, 0.02, 0.025, 0.85)),
+                Node {
+                    padding: UiRect::axes(
+                        Val::Px(28.0),
+                        Val::Px(16.0),
+                    ),
+                    ..default()
+                },
+            ));
+        });
+}
 // "collider_"로 시작하는 메시에 자동으로 물리 충돌체(Trimesh) 부착
 fn setup_colliders_from_glb(
     mut commands: Commands,
@@ -125,9 +218,13 @@ fn grab_cursor(
 fn player_look(
     mouse_motion: Res<AccumulatedMouseMotion>,
     cursor_q: Query<&CursorOptions, With<PrimaryWindow>>,
+    inspection: Res<InspectionState>,
     mut player_q: Query<&mut Transform, (With<Player>, Without<PlayerCamera>)>,
     mut cam_q: Query<&mut Transform, With<PlayerCamera>>,
 ) {
+    if inspection.active.is_some() {
+        return;
+    }
     let Ok(cursor) = cursor_q.single() else {
         return;
     };
@@ -158,6 +255,7 @@ fn player_move(
         (&Transform, &mut LinearVelocity, &RayHits, &mut GravityScale),
         With<Player>,
     >,
+    inspection: Res<InspectionState>,
 ) {
     let Ok((tf, mut vel, hits, mut gravity)) = player_q.single_mut() else {
         return;
@@ -176,7 +274,11 @@ fn player_move(
             return;
         }
     }
-
+    if inspection.active.is_some() {
+        vel.x = 0.0;
+        vel.z = 0.0;
+        return;
+    }
     let mut dir = Vec3::ZERO;
     if keys.pressed(KeyCode::KeyW) {
         dir += *tf.forward();
@@ -235,4 +337,80 @@ fn player_crouch(
         .translation
         .y
         .lerp(target_height, 1.0 - (-12.0 * time.delta_secs()).exp());
+}
+fn inspect_exhibit(
+    mut inspection: ResMut<InspectionState>,
+    mouse_motion: Res<AccumulatedMouseMotion>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut exhibits: Query<(&mut Transform, &Exhibit)>,
+) {
+    let Some(entity) = inspection.active else {
+        return;
+    };
+
+    let Ok((mut tf, exhibit)) = exhibits.get_mut(entity) else {
+        inspection.active = None;
+        return;
+    };
+
+    // Exit inspection
+    if keys.just_pressed(KeyCode::Escape) {
+        tf.rotation = exhibit.original_rotation;
+        inspection.active = None;
+        info!("Exited inspection");
+        return;
+    }
+
+    // Reset rotation
+    if keys.just_pressed(KeyCode::KeyR) {
+        tf.rotation = exhibit.original_rotation;
+        return;
+    }
+
+    // Rotate while dragging
+    if mouse.pressed(MouseButton::Left) {
+        let delta = mouse_motion.delta;
+        let sensitivity = 0.005;
+
+        tf.rotate_y(delta.x * sensitivity);
+        tf.rotate_local_x(delta.y * sensitivity);
+    }
+}
+fn inspection_feedback(
+    inspection: Res<InspectionState>,
+    time: Res<Time>,
+    mut camera_q: Query<&mut Projection, With<PlayerCamera>>,
+    mut popup_q: Query<&mut Visibility, With<InspectionPopup>>,
+    mut original_fov: Local<Option<f32>>,
+) {
+    let inspecting = inspection.active.is_some();
+
+    if let Ok(mut visibility) = popup_q.single_mut() {
+        *visibility = if inspecting {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+
+    let Ok(mut projection) = camera_q.single_mut() else {
+        return;
+    };
+
+    let Projection::Perspective(perspective) = &mut *projection else {
+        return;
+    };
+
+    let default_fov = *original_fov.get_or_insert(perspective.fov);
+
+    let target_fov = if inspecting {
+        default_fov * 0.55
+    } else {
+        default_fov
+    };
+
+    let smoothing = 1.0 - (-12.0 * time.delta_secs()).exp();
+
+    perspective.fov = perspective.fov.lerp(target_fov, smoothing);
 }
