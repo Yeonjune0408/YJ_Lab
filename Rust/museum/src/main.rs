@@ -63,12 +63,13 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
         .spawn((
             Player,
             RigidBody::Dynamic,
+            GravityScale(0.0),
             Collider::capsule(0.35, 1.0),
             LockedAxes::ROTATION_LOCKED,
             Friction::new(0.0),
-            Transform::from_xyz(0.0, 1.0, 0.0),
+            Transform::from_xyz(0.0, 3.0, 0.0),
             RayCaster::new(Vec3::ZERO, Dir3::NEG_Y)
-                .with_max_distance(0.95)
+                .with_max_distance(5.0)
                 .with_max_hits(1)
                 .with_ignore_self(true),
         ))
@@ -84,33 +85,19 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
 // "collider_"로 시작하는 메시에 자동으로 물리 충돌체(Trimesh) 부착
 fn setup_colliders_from_glb(
     mut commands: Commands,
-    added_meshes: Query<(Entity, &Mesh3d, Option<&Name>), Added<Mesh3d>>,
-    parents: Query<&ChildOf>,
-    names: Query<&Name>,
+    added_meshes: Query<(Entity, &Mesh3d), Added<Mesh3d>>,
     meshes: Res<Assets<Mesh>>,
 ) {
-    for (entity, mesh_handle, own_name) in &added_meshes {
-        let mut is_collider = own_name
-            .map(|n| n.as_str().starts_with("collider_"))
-            .unwrap_or(false);
+    for (entity, mesh_handle) in &added_meshes {
+        if let Some(mesh) = meshes.get(mesh_handle)
+            && let Some(collider) = Collider::trimesh_from_mesh(mesh)
+        {
+            commands
+                .entity(entity)
+                .insert((RigidBody::Static, collider));
 
-        if !is_collider {
-            for ancestor in parents.iter_ancestors(entity) {
-                if let Ok(name) = names.get(ancestor)
-                    && name.as_str().starts_with("collider_")
-                {
-                    is_collider = true;
-                    break;
-                }
-            }
+            info!("Created collider for {:?}", entity);
         }
-
-        if is_collider && let Some(mesh) = meshes.get(mesh_handle)
-            && let Some(collider) = Collider::trimesh_from_mesh(mesh) {
-                commands
-                    .entity(entity)
-                    .insert((RigidBody::Static, collider));
-            }
     }
 }
 
@@ -167,11 +154,28 @@ fn player_look(
 // WASD 이동 (Shift: 빠르게 달리기)
 fn player_move(
     keys: Res<ButtonInput<KeyCode>>,
-    mut player_q: Query<(&Transform, &mut LinearVelocity, &RayHits), With<Player>>,
+    mut player_q: Query<
+        (&Transform, &mut LinearVelocity, &RayHits, &mut GravityScale),
+        With<Player>,
+    >,
 ) {
-    let Ok((tf, mut vel, hits)) = player_q.single_mut() else {
+    let Ok((tf, mut vel, hits, mut gravity)) = player_q.single_mut() else {
         return;
     };
+    if keys.just_pressed(KeyCode::KeyP) {
+        info!("Player position: {:?}", tf.translation);
+        info!("Ray hits: {:?}", hits);
+        info!("Gravity: {}", gravity.0);
+    }
+    if gravity.0 == 0.0 {
+        if hits.iter().any(|hit| hit.normal.y > 0.7) {
+            gravity.0 = 1.0;
+            info!("Floor detected! Gravity enabled.");
+        } else {
+            vel.0 = Vec3::ZERO;
+            return;
+        }
+    }
 
     let mut dir = Vec3::ZERO;
     if keys.pressed(KeyCode::KeyW) {
@@ -204,7 +208,9 @@ fn player_move(
         vel.x = 0.0;
         vel.z = 0.0;
     }
-    let grounded = hits.iter().any(|hit| hit.normal.y > 0.7);
+    let grounded = hits
+        .iter()
+        .any(|hit| hit.normal.y > 0.7 && hit.distance <= 0.95);
 
     if keys.just_pressed(KeyCode::Space) && grounded && vel.y <= 0.1 {
         vel.y = 4.5;
