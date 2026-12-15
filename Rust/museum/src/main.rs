@@ -99,7 +99,7 @@ fn detect_exhibit(
         let distance = offset.length();
         let alignment = forward.dot(offset.normalize_or_zero());
 
-        if distance < 3.0 && alignment > 0.95 {
+        if distance < 5.0 && alignment > 0.95 {
             if keys.just_pressed(KeyCode::KeyE) {
                 inspection.active = Some(entity);
                 info!("Inspecting: {}", name);
