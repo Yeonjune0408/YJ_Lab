@@ -4,7 +4,10 @@ use bevy::{
     prelude::*,
     window::{CursorGrabMode, CursorOptions, PrimaryWindow},
 };
-
+use bevy::{
+    camera::{RenderTarget, primitives::Aabb, visibility::RenderLayers},
+    render::render_resource::TextureFormat,
+};
 fn main() {
     App::new()
         .add_plugins((
@@ -31,16 +34,206 @@ fn main() {
             setup_exhibits,
             (
                 detect_exhibit,
-                inspect_exhibit,
-                inspection_feedback,
                 grab_cursor,
                 player_look,
                 player_move,
                 player_crouch,
+                update_exhibit_viewer,
             ).chain(),
         ),
     )
         .run();
+}
+struct ExhibitViewer {
+    source: Entity,
+    pivot: Entity,
+    camera: Entity,
+    light: Entity,
+    overlay: Entity,
+    image: Handle<Image>,
+    rotation: Quat,
+}
+
+fn update_exhibit_viewer(
+    mut commands: Commands,
+    mut inspection: ResMut<InspectionState>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    children: Query<&Children>,
+    meshes: Query<(
+        &Mesh3d,
+        &MeshMaterial3d<StandardMaterial>,
+        &GlobalTransform,
+        &Aabb,
+    )>,
+    mut images: ResMut<Assets<Image>>,
+    mut viewer: Local<Option<ExhibitViewer>>,
+) {
+    if keys.just_pressed(KeyCode::Escape) {
+        inspection.active = None;
+    }
+
+    if let Some(open) = viewer.as_ref()
+        && inspection.active != Some(open.source)
+    {
+        let open = viewer.take().unwrap();
+        for entity in [open.pivot, open.camera, open.light, open.overlay] {
+            commands.entity(entity).despawn();
+        }
+        images.remove(open.image.id());
+    }
+
+    let Some(source) = inspection.active else {
+        return;
+    };
+
+    if let Some(open) = viewer.as_mut() {
+        if keys.just_pressed(KeyCode::KeyR) {
+            open.rotation = Quat::IDENTITY;
+        } else if mouse.pressed(MouseButton::Left) && motion.delta != Vec2::ZERO {
+            let delta = motion.delta * 0.005;
+            open.rotation = Quat::from_rotation_y(delta.x)
+                * Quat::from_rotation_x(delta.y)
+                * open.rotation;
+        } else {
+            return;
+        }
+
+        commands
+            .entity(open.pivot)
+            .insert(Transform::from_rotation(open.rotation));
+        return;
+    }
+
+    let mut parts = Vec::new();
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+
+    for entity in std::iter::once(source).chain(children.iter_descendants(source)) {
+        let Ok((mesh, material, world, bounds)) = meshes.get(entity) else {
+            continue;
+        };
+
+        let center = Vec3::from(bounds.center);
+        let half = Vec3::from(bounds.half_extents);
+        for x in [-1.0, 1.0] {
+            for y in [-1.0, 1.0] {
+                for z in [-1.0, 1.0] {
+                    let corner = center + half * Vec3::new(x, y, z);
+                    let point = world.transform_point(corner);
+                    min = min.min(point);
+                    max = max.max(point);
+                }
+            }
+        }
+
+        parts.push((mesh.clone(), material.clone(), world.compute_transform()));
+    }
+
+    if parts.is_empty() {
+        warn!("No renderable meshes found for exhibit {source:?}");
+        inspection.active = None;
+        return;
+    }
+
+    let center = (min + max) * 0.5;
+    let radius = ((max - min).length() * 0.5).max(0.001);
+    let layer = RenderLayers::layer(1);
+
+    let pivot = commands
+        .spawn((Transform::default(), Visibility::default()))
+        .with_children(|parent| {
+            for (mesh, material, mut transform) in parts {
+                transform.translation = (transform.translation - center) / radius;
+                transform.scale /= radius;
+                parent.spawn((mesh, material, transform, layer.clone()));
+            }
+        })
+        .id();
+
+    let image = images.add(Image::new_target_texture(
+        768,
+        768,
+        TextureFormat::Bgra8UnormSrgb,
+        None,
+    ));
+
+    let camera = commands
+        .spawn((
+            Camera3d::default(),
+            Camera {
+                order: -1,
+                clear_color: ClearColorConfig::Custom(Color::srgb(0.09, 0.10, 0.12)),
+                ..default()
+            },
+            RenderTarget::Image(image.clone().into()),
+            Transform::from_xyz(0.0, 0.0, 3.5).looking_at(Vec3::ZERO, Vec3::Y),
+            layer.clone(),
+        ))
+        .id();
+
+    let light = commands
+        .spawn((
+            DirectionalLight {
+                illuminance: 9_000.0,
+                ..default()
+            },
+            Transform::from_xyz(2.0, 3.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+            layer,
+        ))
+        .id();
+
+    let overlay = commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.72)),
+        ))
+        .with_children(|parent| {
+            parent
+                .spawn((
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        align_items: AlignItems::Center,
+                        padding: UiRect::all(Val::Px(12.0)),
+                        row_gap: Val::Px(12.0),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgb(0.06, 0.07, 0.08)),
+                ))
+                .with_children(|panel| {
+                    panel.spawn((
+                        ImageNode::new(image.clone()),
+                        Node {
+                            width: Val::VMin(64.0),
+                            height: Val::VMin(64.0),
+                            ..default()
+                        },
+                    ));
+                    panel.spawn((
+                        Text::new("Drag to rotate    [R] Reset    [Esc] Close"),
+                        TextColor(Color::WHITE),
+                    ));
+                });
+        })
+        .id();
+
+    *viewer = Some(ExhibitViewer {
+        source,
+        pivot,
+        camera,
+        light,
+        overlay,
+        image,
+        rotation: Quat::IDENTITY,
+    });
 }
 #[derive(Component)]
 struct InspectionPopup;
