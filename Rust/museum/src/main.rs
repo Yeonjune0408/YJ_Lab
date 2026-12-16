@@ -8,6 +8,36 @@ use bevy::{
     camera::{RenderTarget, primitives::Aabb, visibility::RenderLayers},
     render::render_resource::TextureFormat,
 };
+use bevy::mesh::VertexAttributeValues;
+
+fn corridor_floor_collider(mesh: &Mesh) -> Option<Collider> {
+    let VertexAttributeValues::Float32x3(positions) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)?
+    else {
+        return None;
+    };
+
+    let mut vertices = positions.iter().copied().map(Vec3::from_array);
+    let first = vertices.next()?;
+    let (min, max) = vertices.fold((first, first), |(min, max), vertex| {
+        (min.min(vertex), max.max(vertex))
+    });
+
+    let size = max - min;
+    if size.x <= 0.0 || size.z <= 0.0 || size.y > 0.001 {
+        return None;
+    }
+
+    let thickness = 0.10;
+    let mut center = (min + max) * 0.5;
+    center.y = max.y - thickness * 0.5;
+
+    Some(Collider::compound(vec![(
+        center,
+        Quat::IDENTITY,
+        Collider::cuboid(size.x, thickness, size.z),
+    )]))
+}
 fn main() {
     App::new()
         .add_plugins((
@@ -254,6 +284,9 @@ fn setup_exhibits(
     exhibits: Query<(Entity, &Name, &Transform), Added<Name>>,
 ) {
     for (entity, name, tf) in &exhibits {
+        if name.as_str().to_ascii_lowercase().contains("hall03") {
+            info!("GLB node: {:?}", name.as_str());
+        }
         if name.as_str().starts_with("Exhibit_") {
             commands.entity(entity).insert(Exhibit {
                 original_rotation: tf.rotation,
@@ -309,6 +342,7 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>) {
         asset_server.load(GltfAssetLabel::Scene(0).from_asset("museum.glb")),
     ));
     // 2. 임시 태양광 조명
+
     commands.spawn((
         DirectionalLight {
             illuminance: 12_000.0,
@@ -398,16 +432,40 @@ fn setup_colliders_from_glb(
     mut commands: Commands,
     added_meshes: Query<(Entity, &Mesh3d), Added<Mesh3d>>,
     meshes: Res<Assets<Mesh>>,
+    parents: Query<&ChildOf>,
+    names: Query<&Name>,
 ) {
     for (entity, mesh_handle) in &added_meshes {
-        if let Some(mesh) = meshes.get(mesh_handle)
-            && let Some(collider) = Collider::trimesh_from_mesh(mesh)
-        {
-            commands
-                .entity(entity)
-                .insert((RigidBody::Static, collider));
+        let Some(mesh) = meshes.get(mesh_handle) else {
+            continue;
+        };
 
-            info!("Created collider for {:?}", entity);
+        let is_corridor_floor = std::iter::once(entity)
+            .chain(parents.iter_ancestors(entity))
+            .any(|node| {
+                names
+                    .get(node)
+                    .is_ok_and(|name| name.as_str() == "Hall03.Floor")
+            });
+        if is_corridor_floor {
+            info!("Matched Hall03.Floor mesh: {entity:?}");
+        }
+        let collider = if is_corridor_floor {
+            match corridor_floor_collider(mesh) {
+                Some(collider) => {
+                    info!("Using cuboid collider for Hall03.Floor");
+                    Some(collider)
+                }
+                None => {
+                    warn!("Hall03.Floor is not a flat XZ mesh in local coordinates");
+                    Collider::trimesh_from_mesh(mesh)
+                }
+            }
+        } else {
+            Collider::trimesh_from_mesh(mesh)
+        };
+        if let Some(collider) = collider {
+            commands.entity(entity).insert((RigidBody::Static, collider));
         }
     }
 }
@@ -469,6 +527,8 @@ fn player_look(
 // WASD 이동 (Shift: 빠르게 달리기)
 fn player_move(
     keys: Res<ButtonInput<KeyCode>>,
+    mut jumping: Local<bool>,
+    player_contacts: Query<&CollidingEntities, With<Player>>,
     mut player_q: Query<
         (&Transform, &mut LinearVelocity, &RayHits, &mut GravityScale),
         With<Player>,
@@ -478,6 +538,15 @@ fn player_move(
     let Ok((tf, mut vel, hits, mut gravity)) = player_q.single_mut() else {
         return;
     };
+    if vel.y > 0.3 && !keys.pressed(KeyCode::Space) {
+        info!(
+        "Unexpected rise at {:?}, vy={:.2}, contacts={:?}, ray={:?}",
+        tf.translation,
+        vel.y,
+        player_contacts.single().ok(),
+        hits,
+    );
+    }
     if keys.just_pressed(KeyCode::KeyP) {
         info!("Player position: {:?}", tf.translation);
         info!("Ray hits: {:?}", hits);
@@ -487,9 +556,6 @@ fn player_move(
         if hits.iter().any(|hit| hit.normal.y > 0.7) {
             gravity.0 = 1.0;
             info!("Floor detected! Gravity enabled.");
-        } else {
-            vel.0 = Vec3::ZERO;
-            return;
         }
     }
     if inspection.active.is_some() {
@@ -532,8 +598,15 @@ fn player_move(
         .iter()
         .any(|hit| hit.normal.y > 0.7 && hit.distance <= 0.95);
 
+    if vel.y <= 0.0 {
+        *jumping = false;
+    }
+
     if keys.just_pressed(KeyCode::Space) && grounded && vel.y <= 0.1 {
         vel.y = 4.5;
+        *jumping = true;
+    } else if grounded && !*jumping && vel.y > 0.0 {
+        vel.y = 0.0;
     }
 }
 fn player_crouch(
