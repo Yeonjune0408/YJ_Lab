@@ -56,7 +56,7 @@ fn main() {
             ..default()
         })
         .init_resource::<InspectionState>()
-        .add_systems(Startup, (setup, setup_inspection_ui, setup_inspect_prompt))
+        .add_systems(Startup, (setup, setup_inspection_ui, setup_inspect_prompt, setup_loading_overlay))
         .add_systems(
         Update,
         (
@@ -69,6 +69,7 @@ fn main() {
                 player_move,
                 player_crouch,
                 update_exhibit_viewer,
+                dismiss_loading_overlay,
             ).chain(),
         ),
     )
@@ -83,7 +84,40 @@ struct ExhibitViewer {
     image: Handle<Image>,
     rotation: Quat,
 }
+#[derive(Component)]
+struct MuseumLoadingOverlay;
 
+fn setup_loading_overlay(mut commands: Commands) {
+    commands
+        .spawn((
+            MuseumLoadingOverlay,
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.05, 0.06, 0.08)),
+            GlobalZIndex(100),
+        ))
+        .with_children(|parent| {
+            parent.spawn(Text::new("Loading museum..."));
+        });
+}
+
+fn dismiss_loading_overlay(
+    mut commands: Commands,
+    player: Query<&GravityScale, With<Player>>,
+    overlays: Query<Entity, With<MuseumLoadingOverlay>>,
+) {
+    if player.single().is_ok_and(|gravity| gravity.0 > 0.0) {
+        for entity in &overlays {
+            commands.entity(entity).despawn();
+        }
+    }
+}
 fn update_exhibit_viewer(
     mut commands: Commands,
     mut inspection: ResMut<InspectionState>,
@@ -177,7 +211,7 @@ fn update_exhibit_viewer(
             for (mesh, material, mut transform) in parts {
                 transform.translation = (transform.translation - center) / radius;
                 transform.scale /= radius;
-                parent.spawn((mesh, material, transform, layer.clone()));
+                parent.spawn((mesh, material, transform, layer.clone(), InspectPreviewMesh));
             }
         })
         .id();
@@ -275,6 +309,8 @@ struct Exhibit;
 struct InspectionState {
     active: Option<Entity>,
 }
+#[derive(Component)]
+struct InspectPreviewMesh;
 #[derive(Component)]
 struct PlayerCamera;
 fn setup_exhibits(
@@ -422,10 +458,14 @@ fn setup_inspect_prompt(mut commands: Commands) {
 // "collider_"로 시작하는 메시에 자동으로 물리 충돌체(Trimesh) 부착
 fn setup_colliders_from_glb(
     mut commands: Commands,
-    added_meshes: Query<(Entity, &Mesh3d), Added<Mesh3d>>,
+    added_meshes: Query<
+        (Entity, &Mesh3d),
+        (Added<Mesh3d>, Without<InspectPreviewMesh>),
+    >,
     meshes: Res<Assets<Mesh>>,
     parents: Query<&ChildOf>,
     names: Query<&Name>,
+
 ) {
     for (entity, mesh_handle) in &added_meshes {
         let Some(mesh) = meshes.get(mesh_handle) else {
@@ -539,6 +579,10 @@ fn player_move(
             gravity.0 = 1.0;
             info!("Floor detected! Gravity enabled.");
         }
+    }
+    if gravity.0 == 0.0 {
+        vel.0 = Vec3::ZERO;
+        return;
     }
     if inspection.active.is_some() {
         vel.x = 0.0;
