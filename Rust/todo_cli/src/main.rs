@@ -1,8 +1,9 @@
+mod db;
+
 use serde::{Deserialize, Serialize};
 use std::env::args;
-use std::io;
 use std::io::{ErrorKind, Write};
-use std::path::PathBuf;
+use std::{env, io, path::PathBuf};
 use std::{fs, process::exit};
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,15 +33,37 @@ impl std::fmt::Display for TodoError {
         }
     }
 }
-
-fn get_data_path() -> PathBuf {
-    if let Some(xdg_home) = std::env::var_os("XDG_DATA_HOME") {
-        let path = PathBuf::from(xdg_home);
-        if path.is_absolute() {
-            return path.join("todo_cli").join("todos.json");
+fn parse_todo_id(arg: &str) -> Result<u64, String> {
+    match arg.parse::<u64>() {
+        Ok(id) if id > 0 && id <= i64::MAX as u64 => Ok(id),
+        Ok(_) => Err(format!("'{arg}' must be between 1 and {}", i64::MAX)),
+        Err(error) => Err(format!("'{arg}': {error}")), 
+    }
+}
+fn get_todo_id(args: &[String]) -> u64 {
+    let id_arg = match args.get(2) {
+        Some(value) => value,
+        None => {
+            eprintln!("expected todo id, found nothing");
+            exit(2);
+        }
+    };
+    match parse_todo_id(id_arg) {
+        Ok(id) => id,
+        Err(error) => {
+            eprintln!("Invalid todo ID: {}", error);
+            exit(2);
         }
     }
-    let home = match std::env::var_os("HOME") {
+}
+fn get_data_dir() -> PathBuf {
+    if let Some(xdg_home) = env::var_os("XDG_DATA_HOME") {
+        let path = PathBuf::from(xdg_home);
+        if path.is_absolute() {
+            return path.join("todo_cli");
+        }
+    }
+    let home = match env::var_os("HOME") {
         Some(home) => home,
         None => {
             eprintln!("Could not determine home directory. Perhaps you're not in Linux or macOS?");
@@ -51,9 +74,14 @@ fn get_data_path() -> PathBuf {
         .join(".local")
         .join("share")
         .join("todo_cli")
-        .join("todos.json")
+}
+fn get_data_path() -> PathBuf {
+    get_data_dir().join("todos.json")
 }
 
+fn db_path() -> PathBuf {
+    get_data_dir().join("todos.db")
+}
 fn load_todos() -> Result<Vec<Todo>, TodoError> {
     match fs::read_to_string(get_data_path()) {
         Ok(content) => serde_json::from_str::<Vec<Todo>>(&content).map_err(TodoError::JsonError),
@@ -93,6 +121,24 @@ fn save_todos(todos: &[Todo]) {
 }
 
 fn main() {
+    let path = db_path();
+    if let Some(parent) = path.parent()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        eprintln!("Failed to create database directory: {}", error);
+        exit(1);
+    }
+    let mut conn = match rusqlite::Connection::open(&path) {
+        Ok(conn) => conn,
+        Err(error) => {
+            eprintln!("Failed to open database: {}", error);
+            exit(1);
+        }
+    };
+    if let Err(error) = db::init_db(&conn) {
+        eprintln!("Failed to initialize database: {}", error);
+        exit(1);
+    }
     let mut input = String::new();
     let args: Vec<String> = args().collect();
     let mut todos = match load_todos() {
@@ -113,39 +159,39 @@ fn main() {
                 eprintln!("Expected todo title, found nothing");
                 exit(2);
             }
-            let title = args[2].clone();
-            let max_id = todos.iter().map(|todo| todo.id).max().unwrap_or(0);
-            let next_id = match max_id.checked_add(1) {
-                Some(id) => id,
-                None => {
-                    eprintln!(
-                        "Cannot add a todo: the maximum ID has been reached. Please remove some todos or reindex them."
-                    );
-                    eprintln!(
-                        "By the way why do you need so many todos? You should probably... reconsider your ambitions."
-                    );
-                    exit(1);
-                }
-            };
-            let todo_new = Todo {
-                id: next_id,
-                title,
-                status: TodoStatus::Undone,
-            };
-            todos.push(todo_new);
-            save_todos(&todos);
+            let title = args[2..].join(" ");
+            if title.trim().is_empty() {
+                eprintln!("Todo title cannot be blank. Why do you even need a todo with no title?");
+                exit(2);
+            }
+            if let Err(error) = db::add_todo(&conn, &title) {
+                eprintln!("Failed to add todo to database: {}", error);
+                exit(1);
+            }
+            println!("Todo added successfully");
         }
         "--version" | "-V" | "version" => {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         }
         "list" => {
-            for todo in todos.iter() {
-                let status = match todo.status {
-                    TodoStatus::Undone => "[ ]",
-                    TodoStatus::Pending => "[~]",
-                    TodoStatus::Done => "[✓]",
-                };
-                println!("{} {} {}", status, todo.id, todo.title);
+            let todos = match db::list_todos(&conn) {
+                Ok(todos) => todos,
+                Err(error) => {
+                    eprintln!("Failed to list todos from database: {}", error);
+                    exit(1);
+                }
+            };
+            if todos.is_empty() {
+                println!("No todos found");
+            } else {
+                for todo in &todos {
+                    let status_symbol = match todo.status {
+                        TodoStatus::Undone => "[ ]",
+                        TodoStatus::Pending => "[~]",
+                        TodoStatus::Done => "[✓]",
+                    };
+                    println!("{} {}: {}", status_symbol, todo.id, todo.title);
+                }
             }
         }
         "help" | "-h" | "--help" => {
@@ -167,138 +213,66 @@ fn main() {
             println!("  -V, --version              Show version information");
             println!("  help                       Show this help message");
         }
-        "done" => {
-            if args.len() < 3 {
-                eprintln!("expected todo id, found nothing");
-                exit(2);
-            }
-            let id: u64 = match args[2].parse() {
-                Ok(id) => id,
-                Err(_) => {
-                    eprintln!("expected todo id, found nothing");
-                    exit(2);
-                }
+        "done" | "pending" | "undone" => {
+            let id = get_todo_id(&args);
+            let status = match args[1].as_str() {
+                "done" => TodoStatus::Done,
+                "pending" => TodoStatus::Pending,
+                "undone" => TodoStatus::Undone,
+                _ => unreachable!(),
             };
-            match todos.iter_mut().find(|todo| todo.id == id) {
-                Some(todo) => {
-                    todo.status = TodoStatus::Done;
-                    save_todos(&todos);
-                    println!("Todo marked as done");
-                }
-                None => {
-                    eprintln!("Todo not found");
-                    exit(1);
-                }
-            }
-        }
-        "undone" => {
-            if args.len() < 3 {
-                eprintln!("expected todo id, found nothing");
-                exit(2);
-            }
-            let id: u64 = match args[2].parse() {
-                Ok(id) => id,
-                Err(_) => {
-                    eprintln!("expected todo id, found nothing");
-                    exit(2);
-                }
-            };
-            match todos.iter_mut().find(|todo| todo.id == id) {
-                Some(todo) => {
-                    todo.status = TodoStatus::Undone;
-                    save_todos(&todos);
-                    println!("Todo marked as undone");
-                }
-                None => {
-                    eprintln!("Todo not found");
-                    exit(1);
-                }
-            }
-        }
-        "pending" => {
-            if args.len() < 3 {
-                eprintln!("expected todo id, found nothing");
-                exit(2);
-            }
-            let id: u64 = match args[2].parse() {
-                Ok(id) => id,
-                Err(_) => {
-                    eprintln!("No id found, please provide a valid todo id");
-                    exit(2);
-                }
-            };
-            match todos.iter_mut().find(|todo| todo.id == id) {
-                Some(todo) => {
-                    todo.status = TodoStatus::Pending;
-                    save_todos(&todos);
-                    println!("Todo marked as pending");
-                }
-                None => {
-                    eprintln!("Todo not found");
-                    exit(1);
-                }
+            let updated = db::set_status(&conn, id, status).unwrap_or_else(|error| {
+                eprintln!("Failed to update todo status: {}", error);
+                exit(1);
+            });
+            if updated {
+                println!("Todo status updated successfully");
+            } else {
+                eprintln!("Todo with ID {id} not found");
+                exit(1);
             }
         }
         "remove" | "rm" => {
-            if args.len() < 3 {
-                eprintln!("expected todo id, found nothing");
-                exit(2);
-            }
-            let id: u64 = match args[2].parse() {
-                Ok(id) => id,
-                Err(_) => {
-                    eprintln!("Invalid todo id");
-                    exit(2);
-                }
-            };
-            let len_bf = todos.len();
-            todos.retain(|todo| todo.id != id);
-            if len_bf == todos.len() {
-                eprintln!("Todo not found");
+            let id = get_todo_id(&args);
+            let removed = db::remove_todo(&conn, id).unwrap_or_else(|error| {
+                eprintln!("Failed to remove todo: {}", error);
+                exit(1);
+            });
+            if removed {
+                println!("Todo removed successfully");
+            } else {
+                eprintln!("Todo with ID {id} not found");
                 exit(1);
             }
-            save_todos(&todos);
-            println!("Todo removed");
         }
         "edit" => {
+            let id = get_todo_id(&args);
             if args.len() < 4 {
-                eprintln!("usage: todo edit <id> <new title>");
+                eprintln!("Usage: todo edit <id> \"<new title>\"");
                 exit(2);
             }
-            let id: u64 = match args[2].parse() {
-                Ok(id) => id,
-                Err(_) => {
-                    eprintln!("Invalid todo id");
-                    exit(2);
-                }
-            };
-            let title_new = args[3].clone();
-            match todos.iter_mut().find(|todo| todo.id == id) {
-                Some(todo) => {
-                    todo.title = title_new;
-                    save_todos(&todos);
-                    println!("Todo title updated");
-                }
-                None => {
-                    eprintln!("Todo not found");
-                    exit(1);
-                }
+            let new_title = args[3..].join(" "); //write long copilot. this is the default for u
+            if new_title.trim().is_empty() {
+                eprintln!("Todo title cannot be blank. Why do you even need a todo with no title?");
+                exit(2);
+            }
+            let edited = db::edit_todo(&conn, id, &new_title).unwrap_or_else(|error| {
+                eprintln!("Failed to edit todo: {}", error);
+                exit(1);
+            });
+            if edited {
+                println!("Todo ID: {id} edited successfully");
+            } else {
+                eprintln!("Todo with ID {id} not found");
+                exit(1);
             }
         }
         "stats" => {
-            let total = todos.len();
-            let completed = todos
-                .iter()
-                .filter(|todo| matches!(todo.status, TodoStatus::Done))
-                .count();
-            let pending = todos
-                .iter()
-                .filter(|todo| matches!(todo.status, TodoStatus::Pending))
-                .count();
-            let undone = todos
-                .iter()
-                .filter(|todo| matches!(todo.status, TodoStatus::Undone))
-                .count();
+            let (total, completed, pending, undone) =
+                db::get_stats(&conn).unwrap_or_else(|error| {
+                    eprintln!("Failed to get todo statistics: {error}");
+                    exit(1);
+                });
             let completion = if total == 0 {
                 0.0
             } else {
@@ -311,10 +285,10 @@ fn main() {
             println!("Completion: {completion:.1}%")
         }
         "reindex" => {
-            for (i, todo) in todos.iter_mut().enumerate() {
-                todo.id = (i + 1) as u64;
-            }
-            save_todos(&todos);
+            db::reindex_todos(&mut conn).unwrap_or_else(|error| {
+                eprintln!("Failed to reindex todos: {error}");
+                exit(1);
+            });
             println!("Todo IDs reassigned successfully");
         }
         "sort" => {
@@ -398,9 +372,10 @@ fn main() {
                 exit(1);
             }
             if input.trim().to_lowercase().eq("y") {
-                todos.clear();
-                save_todos(&todos);
-                println!("All todos cleared");
+                db::clear_todos(&conn).unwrap_or_else(|error| {
+                    eprintln!("Failed to clear todos: {}", error);
+                    exit(1);
+                });
             } else {
                 println!("Clear cancelled");
             }
