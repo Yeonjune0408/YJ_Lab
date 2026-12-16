@@ -270,9 +270,7 @@ struct InspectionPopup;
 #[derive(Component)]
 struct Player;
 #[derive(Component)]
-struct Exhibit {
-    original_rotation: Quat,
-}
+struct Exhibit;
 #[derive(Resource, Default)]
 struct InspectionState {
     active: Option<Entity>,
@@ -281,18 +279,12 @@ struct InspectionState {
 struct PlayerCamera;
 fn setup_exhibits(
     mut commands: Commands,
-    exhibits: Query<(Entity, &Name, &Transform), Added<Name>>,
+    exhibits: Query<(Entity, &Name), Added<Name>>,
 ) {
-    for (entity, name, tf) in &exhibits {
-        if name.as_str().to_ascii_lowercase().contains("hall03") {
-            info!("GLB node: {:?}", name.as_str());
-        }
+    for (entity, name) in &exhibits {
         if name.as_str().starts_with("Exhibit_") {
-            commands.entity(entity).insert(Exhibit {
-                original_rotation: tf.rotation,
-            });
-
-            info!("Registered exhibit: {}", name);
+            commands.entity(entity).insert(Exhibit);
+            info!("Registered exhibit: {name}");
         }
     }
 }
@@ -528,7 +520,6 @@ fn player_look(
 fn player_move(
     keys: Res<ButtonInput<KeyCode>>,
     mut jumping: Local<bool>,
-    player_contacts: Query<&CollidingEntities, With<Player>>,
     mut player_q: Query<
         (&Transform, &mut LinearVelocity, &RayHits, &mut GravityScale),
         With<Player>,
@@ -538,15 +529,6 @@ fn player_move(
     let Ok((tf, mut vel, hits, mut gravity)) = player_q.single_mut() else {
         return;
     };
-    if vel.y > 0.3 && !keys.pressed(KeyCode::Space) {
-        info!(
-        "Unexpected rise at {:?}, vy={:.2}, contacts={:?}, ray={:?}",
-        tf.translation,
-        vel.y,
-        player_contacts.single().ok(),
-        hits,
-    );
-    }
     if keys.just_pressed(KeyCode::KeyP) {
         info!("Player position: {:?}", tf.translation);
         info!("Ray hits: {:?}", hits);
@@ -628,80 +610,4 @@ fn player_crouch(
         .translation
         .y
         .lerp(target_height, 1.0 - (-12.0 * time.delta_secs()).exp());
-}
-fn inspect_exhibit(
-    mut inspection: ResMut<InspectionState>,
-    mouse_motion: Res<AccumulatedMouseMotion>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mut exhibits: Query<(&mut Transform, &Exhibit)>,
-) {
-    let Some(entity) = inspection.active else {
-        return;
-    };
-
-    let Ok((mut tf, exhibit)) = exhibits.get_mut(entity) else {
-        inspection.active = None;
-        return;
-    };
-
-    // Exit inspection
-    if keys.just_pressed(KeyCode::Escape) {
-        tf.rotation = exhibit.original_rotation;
-        inspection.active = None;
-        info!("Exited inspection");
-        return;
-    }
-
-    // Reset rotation
-    if keys.just_pressed(KeyCode::KeyR) {
-        tf.rotation = exhibit.original_rotation;
-        return;
-    }
-
-    // Rotate while dragging
-    if mouse.pressed(MouseButton::Left) {
-        let delta = mouse_motion.delta;
-        let sensitivity = 0.005;
-
-        tf.rotate_y(delta.x * sensitivity);
-        tf.rotate_local_x(delta.y * sensitivity);
-    }
-}
-fn inspection_feedback(
-    inspection: Res<InspectionState>,
-    time: Res<Time>,
-    mut camera_q: Query<&mut Projection, With<PlayerCamera>>,
-    mut popup_q: Query<&mut Visibility, With<InspectionPopup>>,
-    mut original_fov: Local<Option<f32>>,
-) {
-    let inspecting = inspection.active.is_some();
-
-    if let Ok(mut visibility) = popup_q.single_mut() {
-        *visibility = if inspecting {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-    }
-
-    let Ok(mut projection) = camera_q.single_mut() else {
-        return;
-    };
-
-    let Projection::Perspective(perspective) = &mut *projection else {
-        return;
-    };
-
-    let default_fov = *original_fov.get_or_insert(perspective.fov);
-
-    let target_fov = if inspecting {
-        default_fov * 0.55
-    } else {
-        default_fov
-    };
-
-    let smoothing = 1.0 - (-12.0 * time.delta_secs()).exp();
-
-    perspective.fov = perspective.fov.lerp(target_fov, smoothing);
 }
