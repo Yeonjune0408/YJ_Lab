@@ -1,0 +1,53 @@
+name: Deploy museum
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - uses: actions/configure-pages@v5
+
+      - name: Build museum
+        working-directory: Rust/museum
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --locked --release -p war_museum --target wasm32-unknown-unknown
+
+          metadata=$(cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown)
+          target_dir=$(jq -r '.target_directory' <<< "$metadata")
+          bindgen_version=$(jq -er '
+            [.packages[] | select(.name == "wasm-bindgen") | .version]
+            | unique
+            | if length == 1 then .[0] else error("Expected one wasm-bindgen version") end
+          ' <<< "$metadata")
+
+          cargo install wasm-bindgen-cli --locked --version "$bindgen_version"
+          wasm-bindgen --target web --out-dir dist --out-name museum \
+            "$target_dir/wasm32-unknown-unknown/release/war_museum.wasm"
+
+          mkdir -p dist/assets
+          cp -- web/index.html dist/index.html
+          test "$(head -c 4 assets/museum.glb)" = glTF
+          cp -- assets/museum.glb dist/assets/museum.glb
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: Rust/museum/dist
+
+      - uses: actions/deploy-pages@v4
+        id: deploy
