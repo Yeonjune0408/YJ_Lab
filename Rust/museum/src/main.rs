@@ -1,18 +1,17 @@
 use avian3d::prelude::*;
+use bevy::mesh::VertexAttributeValues;
+use bevy::{
+    camera::{RenderTarget, primitives::Aabb, visibility::RenderLayers},
+    render::render_resource::TextureFormat,
+};
 use bevy::{
     input::mouse::AccumulatedMouseMotion,
     prelude::*,
     window::{CursorGrabMode, CursorOptions, PrimaryWindow},
 };
-use bevy::{
-    camera::{RenderTarget, primitives::Aabb, visibility::RenderLayers},
-    render::render_resource::TextureFormat,
-};
-use bevy::mesh::VertexAttributeValues;
 
 fn corridor_floor_collider(mesh: &Mesh) -> Option<Collider> {
-    let VertexAttributeValues::Float32x3(positions) =
-        mesh.attribute(Mesh::ATTRIBUTE_POSITION)?
+    let VertexAttributeValues::Float32x3(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)?
     else {
         return None;
     };
@@ -56,23 +55,34 @@ fn main() {
             ..default()
         })
         .init_resource::<InspectionState>()
-        .add_systems(Startup, (setup, setup_inspection_ui, setup_inspect_prompt, setup_loading_overlay))
+        .init_resource::<MuseumEntry>()
         .add_systems(
-        Update,
-        (
-            setup_colliders_from_glb,
-            setup_exhibits,
+            Startup,
             (
-                detect_exhibit,
-                grab_cursor,
-                player_look,
-                player_move,
-                player_crouch,
-                update_exhibit_viewer,
-                dismiss_loading_overlay,
-            ).chain(),
-        ),
-    )
+                setup,
+                setup_inspection_ui,
+                setup_inspect_prompt,
+                setup_loading_overlay,
+            ),
+        )
+        .add_systems(
+            Update,
+            (
+                setup_colliders_from_glb,
+                setup_exhibits,
+                (
+                    detect_exhibit,
+                    grab_cursor,
+                    player_look,
+                    player_move,
+                    warm_up_museum,
+                    player_crouch,
+                    update_exhibit_viewer,
+                    dismiss_loading_overlay,
+                )
+                    .chain(),
+            ),
+        )
         .run();
 }
 struct ExhibitViewer {
@@ -87,6 +97,14 @@ struct ExhibitViewer {
 #[derive(Component)]
 struct MuseumLoadingOverlay;
 
+#[derive(Resource, Default)]
+struct MuseumEntry {
+    warmup_done: bool,
+    entered: bool,
+}
+
+#[derive(Component)]
+struct MuseumLoadingText;
 fn setup_loading_overlay(mut commands: Commands) {
     commands
         .spawn((
@@ -103,17 +121,38 @@ fn setup_loading_overlay(mut commands: Commands) {
             GlobalZIndex(100),
         ))
         .with_children(|parent| {
-            parent.spawn(Text::new("Loading museum..."));
+            parent.spawn((MuseumLoadingText, Text::new("Loading museum...")));
         });
 }
 
 fn dismiss_loading_overlay(
     mut commands: Commands,
     player: Query<&GravityScale, With<Player>>,
-    overlays: Query<Entity, With<MuseumLoadingOverlay>>,
+    entry: Res<MuseumEntry>,
+    mut overlays: Query<(Entity, &mut BackgroundColor), With<MuseumLoadingOverlay>>,
+    mut labels: Query<&mut Text, With<MuseumLoadingText>>,
 ) {
-    if player.single().is_ok_and(|gravity| gravity.0 > 0.0) {
-        for entity in &overlays {
+    if !player.single().is_ok_and(|gravity| gravity.0 > 0.0) {
+        return;
+    }
+    if cfg!(target_arch = "wasm32") && !entry.warmup_done {
+        if let Ok(mut label) = labels.single_mut() {
+            if label.0 != "Preparing rooms..." {
+                label.0 = "Preparing rooms...".into();
+            }
+        }
+        return;
+    }
+    for (entity, mut background) in &mut overlays {
+        if cfg!(target_arch = "wasm32") && !entry.entered {
+            background.0 = Color::srgba(0.05, 0.06, 0.08, 0.65);
+
+            if let Ok(mut label) = labels.single_mut() {
+                if label.0 != "Click to enter" {
+                    label.0 = "Click to enter".into();
+                }
+            }
+        } else {
             commands.entity(entity).despawn();
         }
     }
@@ -134,7 +173,7 @@ fn update_exhibit_viewer(
     mut images: ResMut<Assets<Image>>,
     mut viewer: Local<Option<ExhibitViewer>>,
 ) {
-    if keys.just_pressed(KeyCode::Escape) {
+    if keys.just_pressed(KeyCode::KeyQ) {
         inspection.active = None;
     }
 
@@ -157,9 +196,8 @@ fn update_exhibit_viewer(
             open.rotation = Quat::IDENTITY;
         } else if mouse.pressed(MouseButton::Left) && motion.delta != Vec2::ZERO {
             let delta = motion.delta * 0.005;
-            open.rotation = Quat::from_rotation_y(delta.x)
-                * Quat::from_rotation_x(delta.y)
-                * open.rotation;
+            open.rotation =
+                Quat::from_rotation_y(delta.x) * Quat::from_rotation_x(delta.y) * open.rotation;
         } else {
             return;
         }
@@ -282,7 +320,7 @@ fn update_exhibit_viewer(
                         },
                     ));
                     panel.spawn((
-                        Text::new("Drag to rotate    [R] Reset    [Esc] Close"),
+                        Text::new("Drag to rotate    [R] Reset    [Q] Close"),
                         TextColor(Color::WHITE),
                     ));
                 });
@@ -313,10 +351,7 @@ struct InspectionState {
 struct InspectPreviewMesh;
 #[derive(Component)]
 struct PlayerCamera;
-fn setup_exhibits(
-    mut commands: Commands,
-    exhibits: Query<(Entity, &Name), Added<Name>>,
-) {
+fn setup_exhibits(mut commands: Commands, exhibits: Query<(Entity, &Name), Added<Name>>) {
     for (entity, name) in &exhibits {
         if name.as_str().starts_with("Exhibit_") {
             commands.entity(entity).insert(Exhibit);
@@ -421,16 +456,13 @@ fn setup_inspection_ui(mut commands: Commands) {
             parent.spawn((
                 Text::new(
                     "EXHIBIT INSPECTION\n\
-                     [LMB + Drag] Rotate    [R] Reset    [Esc] Exit"
+                     [LMB + Drag] Rotate    [R] Reset    [Esc] Exit",
                 ),
                 TextColor(Color::WHITE),
                 TextLayout::new_with_justify(Justify::Center),
                 BackgroundColor(Color::srgba(0.02, 0.02, 0.025, 0.85)),
                 Node {
-                    padding: UiRect::axes(
-                        Val::Px(28.0),
-                        Val::Px(16.0),
-                    ),
+                    padding: UiRect::axes(Val::Px(28.0), Val::Px(16.0)),
                     ..default()
                 },
             ));
@@ -458,14 +490,10 @@ fn setup_inspect_prompt(mut commands: Commands) {
 // "collider_"로 시작하는 메시에 자동으로 물리 충돌체(Trimesh) 부착
 fn setup_colliders_from_glb(
     mut commands: Commands,
-    added_meshes: Query<
-        (Entity, &Mesh3d),
-        (Added<Mesh3d>, Without<InspectPreviewMesh>),
-    >,
+    added_meshes: Query<(Entity, &Mesh3d), (Added<Mesh3d>, Without<InspectPreviewMesh>)>,
     meshes: Res<Assets<Mesh>>,
     parents: Query<&ChildOf>,
     names: Query<&Name>,
-
 ) {
     for (entity, mesh_handle) in &added_meshes {
         let Some(mesh) = meshes.get(mesh_handle) else {
@@ -497,7 +525,9 @@ fn setup_colliders_from_glb(
             Collider::trimesh_from_mesh(mesh)
         };
         if let Some(collider) = collider {
-            commands.entity(entity).insert((RigidBody::Static, collider));
+            commands
+                .entity(entity)
+                .insert((RigidBody::Static, collider));
         }
     }
 }
@@ -507,12 +537,22 @@ fn grab_cursor(
     mut cursor_q: Query<&mut CursorOptions, With<PrimaryWindow>>,
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
+    mut entry: ResMut<MuseumEntry>,
+    player_q: Query<&GravityScale, With<Player>>,
 ) {
     let Ok(mut cursor) = cursor_q.single_mut() else {
         return;
     };
 
     if mouse.just_pressed(MouseButton::Left) {
+        if cfg!(target_arch = "wasm32") {
+            let floor_ready = player_q.single().is_ok_and(|gravity| gravity.0 > 0.0);
+            if !floor_ready || !entry.warmup_done {
+                return;
+            }
+            entry.entered = true;
+        }
+
         cursor.grab_mode = CursorGrabMode::Locked;
         cursor.visible = false;
     }
@@ -555,11 +595,54 @@ fn player_look(
         cam_tf.rotation = Quat::from_euler(EulerRot::YXZ, yaw, new_pitch, roll);
     }
 }
+fn warm_up_museum(
+    mut room_index: Local<usize>,
+    mut player_q: Query<(&mut Transform, &GravityScale), With<Player>>,
+    mut starting_rotation: Local<Option<Quat>>,
+    mut frames_at_view: Local<u8>,
+    mut entry: ResMut<MuseumEntry>,
+) {
 
+    if !cfg!(target_arch = "wasm32") {
+        return;
+    }
+    const ROOM_ANGLES: [f32; 3] = [90.0, 180.0, 270.0];
+    let Ok((mut player_tf, gravity)) = player_q.single_mut() else {
+        return;
+    };
+
+    if gravity.0 <= 0.0 || entry.warmup_done {
+        return;
+    }
+    match *starting_rotation {
+        None => {
+            let start = player_tf.rotation;
+            *starting_rotation = Some(start);
+            player_tf.rotation = Quat::from_rotation_y(ROOM_ANGLES[*room_index].to_radians()) * start;
+        }
+        Some(start) => {
+            *frames_at_view += 1;
+            if *frames_at_view < 10 {
+                return;
+            }
+
+            *frames_at_view = 0;
+            *room_index += 1;
+
+            if let Some(&angle) = ROOM_ANGLES.get(*room_index) {
+                player_tf.rotation = Quat::from_rotation_y(angle.to_radians()) * start;
+            } else {
+                player_tf.rotation = start;
+                entry.warmup_done = true;
+            }
+        }
+    }
+}
 // WASD 이동 (Shift: 빠르게 달리기)
 fn player_move(
     keys: Res<ButtonInput<KeyCode>>,
     mut jumping: Local<bool>,
+    entry: Res<MuseumEntry>,
     mut player_q: Query<
         (&Transform, &mut LinearVelocity, &RayHits, &mut GravityScale),
         With<Player>,
@@ -590,6 +673,11 @@ fn player_move(
         return;
     }
     let mut dir = Vec3::ZERO;
+    if cfg!(target_arch = "wasm32") && !entry.entered {
+        vel.x = 0.0;
+        vel.z = 0.0;
+        return;
+    }
     if keys.pressed(KeyCode::KeyW) {
         dir += *tf.forward();
     }

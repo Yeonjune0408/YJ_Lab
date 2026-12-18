@@ -1,0 +1,37 @@
+<div id="museum-error" role="alert" hidden
+     style="position:fixed; inset:0; z-index:9999; padding:2rem;
+            background:#171717; color:white; font:1rem system-ui">
+  <h1>The museum stopped running</h1>
+  <p>Reload to try again. If it keeps happening, check the browser console.</p>
+  <button type="button" onclick="location.reload()">Reload</button>
+</div>
+
+<script type="module">
+  const errorOverlay = document.getElementById("museum-error");
+
+  function showError(error) {
+    console.error("Museum crashed", error);
+//  errorOverlay.hidden = false;
+  }
+
+  // Catch WASM traps that occur later, such as during a render frame.
+  window.addEventListener("error", (event) => {
+    if (event.error instanceof WebAssembly.RuntimeError) {
+      showError(event.error);
+    }
+  });
+
+  // Catch failures while loading or initializing the WASM module.
+  try {
+    const { default: init } = await import("./museum.js");
+    await init();
+  } catch (error) {
+    showError(error);
+  }
+</script><!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Chungdamn War Museum</title>
+<body style="margin: 0">
+</body>
+</html>
