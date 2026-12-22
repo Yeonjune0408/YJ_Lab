@@ -22,10 +22,44 @@ jobs:
 
       - uses: actions/configure-pages@v5
 
+      - name: Calculate build cache key
+        id: build-key
+        shell: bash
+        run: |
+          hash=$(
+            {
+              git ls-files -s -- . \
+                ':(exclude)Rust/museum/assets/museum.glb' \
+                ':(exclude)Rust/museum/web/index.html'
+              (cd Rust/museum && rustc -vV)
+            } | sha256sum | cut -d ' ' -f1
+          )
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+
+      - name: Cache compiled museum
+        id: wasm-cache
+        uses: actions/cache@v4
+        with:
+          path: Rust/museum/.wasm-cache
+          key: museum-wasm-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.build-key.outputs.hash }}
+
+      - name: Install WASM target
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        working-directory: Rust/museum
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Cache Cargo build
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "Rust -> target"
+          key: museum-wasm
+          cache-workspace-crates: "true"
+
       - name: Build museum
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
         working-directory: Rust/museum
         run: |
-          rustup target add wasm32-unknown-unknown
           cargo build --locked --release -p war_museum --target wasm32-unknown-unknown
 
           metadata=$(cargo metadata --locked --format-version 1 --filter-platform wasm32-unknown-unknown)
@@ -36,12 +70,26 @@ jobs:
             | if length == 1 then .[0] else error("Expected one wasm-bindgen version") end
           ' <<< "$metadata")
 
-          cargo install wasm-bindgen-cli --locked --version "$bindgen_version"
-          wasm-bindgen --target web --out-dir dist --out-name museum \
+          if [ "$(wasm-bindgen --version 2>/dev/null || true)" != "wasm-bindgen $bindgen_version" ]; then
+            cargo install wasm-bindgen-cli --locked --version "$bindgen_version"
+          fi
+
+          mkdir -p .wasm-cache
+
+          wasm-bindgen --target web --out-dir .wasm-cache --out-name museum \
             "$target_dir/wasm32-unknown-unknown/release/war_museum.wasm"
 
+      - name: Prepare deployment
+        working-directory: Rust/museum
+        run: |
+          test -s .wasm-cache/museum_bg.wasm
+          test -s .wasm-cache/museum.js
+
           mkdir -p dist/assets
+
+          cp -r .wasm-cache/. dist/
           cp -- web/index.html dist/index.html
+
           test "$(head -c 4 assets/museum.glb)" = glTF
           cp -- assets/museum.glb dist/assets/museum.glb
 
